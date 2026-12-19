@@ -2087,18 +2087,40 @@ impl Lane<'_> {
                 .copied()
                 .or_else(|| self.info(id).map(|info| Held { id, range: info.range, source: info.source }))
         };
+        let raw = self.rate_snap(moved);
+        // The offset a move of `moving` by `raw` lands on: the group's first edge in reach of a snap
+        // target (skipping the targets the group owns), else its last, kept so the earliest moved clip
+        // does not cross the start of the sequence; `None` when no moved clip is held here.
+        let group_offset = |moving: &[ClipId]| -> Option<(Tick, Option<Tick>)> {
+            let dragged: Vec<Held> = moving.iter().filter_map(|id| held(*id)).collect();
+            let first = dragged.iter().map(|info| info.range.start).min()?;
+            let last = dragged.iter().map(|info| info.range.end()).max()?;
+            let (start, start_hit) = self.snapped(first + raw, moving);
+            let (offset, hit) = if start != first + raw {
+                (start - first, start_hit)
+            } else {
+                let (end, end_hit) = self.snapped(last + raw, moving);
+                (end - last, end_hit)
+            };
+            Some((offset.max(-first), hit))
+        };
         match pressed.grab {
             Grab::Empty => None,
             Grab::Track => {
+                // A Track Select drag moves the clips the panel picked from the press, held in
+                // `pressed.moving` once its capture holds them: it snaps as a Selection move of that
+                // group does. Before the panel fills them (the lane's own first update) the pointer's
+                // frame time stands.
+                let (delta, hit) = group_offset(&pressed.moving).unwrap_or((raw, None));
                 let edit = ClipEdit::Move {
                     clips: Vec::new(),
-                    delta: self.rate_snap(moved),
+                    delta,
                     track_delta: 0,
                     new_track: false,
                     copy: mods.alt,
                     insert: mods.cmd,
                 };
-                Some((edit, None))
+                Some((edit, hit))
             }
             Grab::Body(clip) => match self.tool {
                 TimelineTool::Slip => {
@@ -2112,19 +2134,7 @@ impl Lane<'_> {
                 }
                 TimelineTool::Slide => Some((ClipEdit::Slide { clip, delta: self.rate_snap(moved) }, None)),
                 tool if tool.moves() => {
-                    let dragged: Vec<Held> = pressed.moving.iter().filter_map(|id| held(*id)).collect();
-                    let first = dragged.iter().map(|info| info.range.start).min()?;
-                    let last = dragged.iter().map(|info| info.range.end()).max()?;
-                    let raw = self.rate_snap(moved);
-                    // The moved clips' own edges are no targets: they move with the drag.
-                    let (start, start_hit) = self.snapped(first + raw, &pressed.moving);
-                    let (offset, hit) = if start != first + raw {
-                        (start - first, start_hit)
-                    } else {
-                        let (end, end_hit) = self.snapped(last + raw, &pressed.moving);
-                        (end - last, end_hit)
-                    };
-                    let delta = offset.max(-first);
+                    let (delta, hit) = group_offset(&pressed.moving)?;
                     let edit =
                         ClipEdit::Move { clips: pressed.moving.clone(), delta, track_delta: 0, new_track: false, copy: mods.alt, insert: mods.cmd };
                     Some((edit, hit))
