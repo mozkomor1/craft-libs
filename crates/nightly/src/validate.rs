@@ -260,9 +260,16 @@ fn check_no_symlink_components(root: &Path) -> Result<(), ProfileError> {
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_alias(&meta) {
-                    return Err(ProfileError::SymlinkInProfilePath(current));
-                }
-                if !meta.is_dir() {
+                    // An intermediate component that links to a real directory is allowed:
+                    // atomic distros symlink whole prefixes (Bazzite's /home -> /var/home),
+                    // and everything downstream runs on the canonicalized root (forbidden
+                    // overlaps, portable ancestors), so a link into a stable profile is
+                    // still refused there. The root itself may not be a link.
+                    let resolves_to_dir = current != root && fs::canonicalize(&current).is_ok_and(|p| p.is_dir());
+                    if !resolves_to_dir {
+                        return Err(ProfileError::SymlinkInProfilePath(current));
+                    }
+                } else if !meta.is_dir() {
                     return Err(ProfileError::NotADirectory(current));
                 }
             }
@@ -1061,6 +1068,38 @@ mod tests {
         assert!(matches!(
             validate_and_prepare_root_with(&profile_with_hardlink, &spec, &env, None),
             Err(ProfileError::HardlinkedEntry { nlink: 2, .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_intermediate_symlink_to_a_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("symlink-prefix");
+        let real_home = tmp.path().join("real-home");
+        fs::create_dir_all(real_home.join("user")).expect("create real home");
+        // Bazzite-style: /home -> /var/home, with HOME under the link.
+        let link = tmp.path().join("home");
+        symlink(&real_home, &link).expect("create home link");
+        let home = link.join("user");
+        let env = test_env_with_home(&home);
+        let spec = test_spec(Vec::new());
+        let canonical =
+            validate_and_prepare_root_with(&home.join("profile"), &spec, &env, None).expect("intermediate link to a directory is allowed");
+        assert!(canonical.starts_with(fs::canonicalize(&real_home).expect("canonical real home")), "{canonical:?}");
+
+        // An intermediate link to a file, or a dangling link, is still refused.
+        let file = tmp.path().join("plain-file");
+        fs::write(&file, b"x").expect("write file");
+        let file_link = tmp.path().join("file-link");
+        symlink(&file, &file_link).expect("create file link");
+        assert!(matches!(validate_and_prepare_root_with(&file_link.join("profile"), &spec, &env, None), Err(ProfileError::SymlinkInProfilePath(_))));
+        let broken_link = tmp.path().join("broken-link");
+        symlink(tmp.path().join("missing-target"), &broken_link).expect("create broken link");
+        assert!(matches!(
+            validate_and_prepare_root_with(&broken_link.join("profile"), &spec, &env, None),
+            Err(ProfileError::SymlinkInProfilePath(_))
         ));
     }
 
